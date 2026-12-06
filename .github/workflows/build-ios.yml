@@ -3,54 +3,184 @@ name: Build iOS IPA
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches:
+      - main
+    tags:
+      - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: bvn-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  POCKET2D_BASE_COMMIT: 4d5fd6254c0ac8e7b5aef0b6a604cbd3b0132db1
-  FFDEC_VERSION: "26.2.1"
   JAVA_VERSION: "17"
+  FFDEC_VERSION: "26.2.1"
   CONVERT_JOBS: "6"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   build-ios:
+    name: Build Bleach vs Naruto Pocket for iOS
     runs-on: macos-15
-    timeout-minutes: 240
+    timeout-minutes: 300
 
-    # Shared paths required by the conversion, validation,
-    # staging and build scripts.
     env:
       BVN_DIR: ${{ github.workspace }}
       REPO_ROOT: ${{ github.workspace }}
       STAGE_DIR: ${{ github.workspace }}/build/stage
       LOG_DIR: ${{ github.workspace }}/build-logs
       REPORT_DIR: ${{ github.workspace }}/build-reports
+      APP_BUILD_DIR: ${{ github.workspace }}/build/app
+      OUT_DIR: ${{ github.workspace }}/build/ipa
 
     defaults:
       run:
         shell: bash
 
     steps:
-      # 1. Checkout source and all submodules.
-      - name: Checkout game repo with submodules
+      # ---------------------------------------------------------
+      # 1. CHECKOUT MAIN REPOSITORY
+      # ---------------------------------------------------------
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 1
+          submodules: false
+          persist-credentials: false
 
-      # 2. Record source versions.
+      # ---------------------------------------------------------
+      # 2. VALIDATE SUBMODULE DEFINITIONS
+      # ---------------------------------------------------------
+      - name: Validate submodule configuration
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p "$LOG_DIR" "$REPORT_DIR"
+
+          echo "===== MAIN REPOSITORY ====="
+          git rev-parse HEAD
+
+          echo "===== .gitmodules ====="
+          test -f .gitmodules || {
+            echo "ERROR: .gitmodules is missing"
+            exit 1
+          }
+
+          cat .gitmodules
+
+          echo "===== EXPECTED SUBMODULES ====="
+
+          for path in \
+            external/TagAssets \
+            external/BleachVsNaruto \
+            external/FlashSrc
+          do
+            if ! grep -Fq "path = $path" .gitmodules; then
+              echo "ERROR: $path is not declared in .gitmodules"
+              exit 1
+            fi
+
+            echo "Found: $path"
+          done
+
+          echo "===== GITLINK CHECK ====="
+
+          for path in \
+            external/TagAssets \
+            external/BleachVsNaruto \
+            external/FlashSrc
+          do
+            entry="$(git ls-files --stage "$path")"
+
+            if [[ "$entry" != 160000* ]]; then
+              echo "ERROR: $path is not registered as a Git submodule."
+              echo "Its parent repository entry must have mode 160000."
+              echo "Fix the submodule entry and commit it to the main repository."
+              exit 1
+            fi
+
+            echo "$entry"
+          done
+
+      # ---------------------------------------------------------
+      # 3. INITIALIZE ALL SUBMODULES
+      # ---------------------------------------------------------
+      - name: Initialize and checkout all submodules
+        run: |
+          set -Eeuo pipefail
+
+          echo "Synchronizing submodule URLs..."
+          git submodule sync --recursive
+
+          echo "Initializing submodules..."
+          git submodule update --init --recursive --force
+
+          echo "===== SUBMODULE STATUS ====="
+          git submodule status --recursive
+
+          for path in \
+            external/TagAssets \
+            external/BleachVsNaruto \
+            external/FlashSrc
+          do
+            if [[ ! -e "$path/.git" ]]; then
+              echo "ERROR: $path was not checked out."
+              exit 1
+            fi
+
+            git -C "$path" rev-parse --verify HEAD
+            echo "OK: $path"
+          done
+
+          # Reject uninitialized or conflicted submodules.
+          if git submodule status --recursive | grep -E '^[+-U]'; then
+            echo "ERROR: one or more submodules are not at their pinned commits."
+            exit 1
+          fi
+
+          # Confirm the exact asset used by convert_assets.sh exists.
+          test -f \
+            external/TagAssets/shared/assets/assets/fighter/ichigo.swf || {
+              echo "ERROR: TagAssets fighter SWF is missing."
+              echo "Check the TagAssets repository and its pinned commit."
+              exit 1
+            }
+
+          echo "All required submodules are ready."
+
+      # ---------------------------------------------------------
+      # 4. RECORD SOURCE VERSIONS
+      # ---------------------------------------------------------
       - name: Record source versions
         run: |
-          mkdir -p build-reports build-logs
-          {
-            echo "## Source versions"
-            echo "- game repo: $(git rev-parse HEAD)"
-            git submodule status
-          } | tee build-reports/source_versions.txt
+          set -Eeuo pipefail
 
-      # 3. Cache converted assets.
-      - name: Cache converted assets
+          {
+            echo "Build date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Main repository:"
+            git rev-parse HEAD
+
+            echo
+            echo "Submodules:"
+            git submodule status --recursive
+
+            echo
+            echo "Runner:"
+            uname -a
+
+            echo
+            echo "Xcode:"
+            xcodebuild -version
+          } | tee "$REPORT_DIR/source_versions.txt"
+
+      # ---------------------------------------------------------
+      # 5. CACHE CONVERTED ASSETS
+      # ---------------------------------------------------------
+      - name: Restore converted asset cache
         uses: actions/cache@v4
         with:
           path: |
@@ -59,62 +189,225 @@ jobs:
             audio/bvn
             data/bvn
             component_types/generated
-          key: bvn-assets-${{ runner.os }}-${{ hashFiles('tools/convert_bvn.py', 'tools/convert_maps.py', 'tools/convert_effects.py', 'tools/convert_ui.py', 'tools/convert_musou_ui.py') }}-${{ hashFiles('ios-port/pocket2d/BASE_COMMIT') }}
+          key: >-
+            bvn-assets-${{ runner.os }}-${{
+            hashFiles(
+              'tools/convert_bvn.py',
+              'tools/convert_maps.py',
+              'tools/convert_effects.py',
+              'tools/convert_ui.py',
+              'tools/convert_musou_ui.py',
+              '.gitmodules',
+              'ios-port/pocket2d/BASE_COMMIT'
+            ) }}-${{ github.sha }}
+          restore-keys: |
+            bvn-assets-${{ runner.os }}-${{
+            hashFiles(
+              'tools/convert_bvn.py',
+              'tools/convert_maps.py',
+              'tools/convert_effects.py',
+              'tools/convert_ui.py',
+              'tools/convert_musou_ui.py',
+              '.gitmodules',
+              'ios-port/pocket2d/BASE_COMMIT'
+            ) }}-
 
-      # 4. Install build dependencies.
-      - name: Install tools
-        run: bash scripts/ios/setup_tools.sh
+      # ---------------------------------------------------------
+      # 6. INSTALL BUILD TOOLS
+      # ---------------------------------------------------------
+      - name: Install build tools
+        run: |
+          set -Eeuo pipefail
 
-      # 5. Convert the full Fighter and Assist roster.
-      - name: Convert assets
-        run: bash scripts/ios/convert_assets.sh
+          bash scripts/ios/setup_tools.sh
 
-      # 6. Validate converted assets.
+          echo "===== TOOL VERSIONS ====="
+          python3 --version
+          cmake --version
+          ninja --version
+          xcodegen --version
+          java -version
+
+      # ---------------------------------------------------------
+      # 7. VERIFY SUBMODULES AGAIN BEFORE CONVERSION
+      # ---------------------------------------------------------
+      - name: Verify asset sources
+        run: |
+          set -Eeuo pipefail
+
+          for path in \
+            external/TagAssets \
+            external/BleachVsNaruto \
+            external/FlashSrc
+          do
+            test -d "$path" || {
+              echo "Missing directory: $path"
+              exit 1
+            }
+
+            test -e "$path/.git" || {
+              echo "Not a Git checkout: $path"
+              exit 1
+            }
+          done
+
+          test -f \
+            external/TagAssets/shared/assets/assets/fighter/ichigo.swf
+
+          test -d external/BleachVsNaruto
+          test -d external/FlashSrc
+
+          echo "Asset source validation passed."
+
+      # ---------------------------------------------------------
+      # 8. CONVERT ORIGINAL GAME ASSETS
+      # ---------------------------------------------------------
+      - name: Convert full game assets
+        run: |
+          set -Eeuo pipefail
+
+          bash scripts/ios/convert_assets.sh
+
+      # ---------------------------------------------------------
+      # 9. VALIDATE CONVERTED ASSETS
+      # ---------------------------------------------------------
       - name: Validate converted assets
-        run: bash scripts/ios/validate_assets.sh
+        run: |
+          set -Eeuo pipefail
 
-      # 7. Fetch Pocket2D and apply the iOS patch.
+          bash scripts/ios/validate_assets.sh
+
+      # ---------------------------------------------------------
+      # 10. READ THE PINNED POCKET2D COMMIT
+      # ---------------------------------------------------------
+      - name: Read Pocket2D base commit
+        run: |
+          set -Eeuo pipefail
+
+          BASE_FILE="$GITHUB_WORKSPACE/ios-port/pocket2d/BASE_COMMIT"
+
+          test -s "$BASE_FILE" || {
+            echo "ERROR: Pocket2D BASE_COMMIT file is missing."
+            exit 1
+          }
+
+          P2D_COMMIT="$(tr -d '[:space:]' < "$BASE_FILE")"
+
+          if [[ ! "$P2D_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "ERROR: BASE_COMMIT must contain a 40-character Git SHA."
+            exit 1
+          fi
+
+          echo "POCKET2D_BASE_COMMIT=$P2D_COMMIT" >> "$GITHUB_ENV"
+
+          echo "Pocket2D commit: $P2D_COMMIT"
+
+      # ---------------------------------------------------------
+      # 11. FETCH POCKET2D AND APPLY IOS PATCH
+      # ---------------------------------------------------------
       - name: Fetch Pocket2D and apply iOS patch
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
           P2D="$RUNNER_TEMP/pocket2d"
 
+          PATCH="$GITHUB_WORKSPACE/ios-port/pocket2d/patches/0001-ios-arm64-runtime.patch"
+
+          test -f "$PATCH" || {
+            echo "ERROR: iOS runtime patch is missing."
+            exit 1
+          }
+
           rm -rf "$P2D"
+
           git init -q "$P2D"
 
           cd "$P2D"
 
-          git remote add origin https://github.com/qiulinfan/pocket2d.git
+          git remote add origin \
+            https://github.com/qiulinfan/pocket2d.git
 
-          git fetch -q --depth 1 origin "$POCKET2D_BASE_COMMIT"
+          git fetch --depth 1 origin "$POCKET2D_BASE_COMMIT"
 
           git checkout -q FETCH_HEAD
 
           git config user.email "ci@local"
-          git config user.name "ci"
+          git config user.name "GitHub Actions"
 
-          git apply "$GITHUB_WORKSPACE/ios-port/pocket2d/patches/0001-ios-arm64-runtime.patch"
+          echo "Checking iOS patch..."
+          git apply --check "$PATCH"
+
+          echo "Applying iOS patch..."
+          git apply "$PATCH"
 
           echo "POCKET2D_DIR=$P2D" >> "$GITHUB_ENV"
 
+          echo "===== POCKET2D SOURCE ====="
           git rev-parse HEAD
 
-      # 8. Build Pocket2D and native dependencies.
-      - name: Build Pocket2D for iOS ARM64
-        run: bash scripts/ios/build_pocket2d_ios.sh
+          echo "===== PATCH STATUS ====="
+          git diff --stat
 
-      # 9. Stage the complete offline game.
+      # ---------------------------------------------------------
+      # 12. BUILD POCKET2D FOR IOS ARM64
+      # ---------------------------------------------------------
+      - name: Build Pocket2D engine for iOS ARM64
+        run: |
+          set -Eeuo pipefail
+
+          test -d "$POCKET2D_DIR"
+
+          bash scripts/ios/build_pocket2d_ios.sh
+
+          test -s ios/Vendor/libpocket2d.a || {
+            echo "ERROR: libpocket2d.a was not generated."
+            exit 1
+          }
+
+      # ---------------------------------------------------------
+      # 13. STAGE OFFLINE GAME PROJECT
+      # ---------------------------------------------------------
       - name: Stage offline game bundle
-        run: bash scripts/ios/stage_project.sh
+        run: |
+          set -Eeuo pipefail
 
-      # 10. Generate and build native iOS app.
-      - name: Build iOS app
-        run: bash scripts/ios/build_app.sh
+          bash scripts/ios/stage_project.sh
 
-      # 11. Package and optionally sign IPA.
+          test -f "$STAGE_DIR/project/game.config"
+          test -f "$STAGE_DIR/project/actions.json"
+          test -d "$STAGE_DIR/project/images/bvn"
+          test -d "$STAGE_DIR/project/data/bvn"
+          test -d "$STAGE_DIR/.engine/system"
+
+          echo "Offline game bundle staged successfully."
+
+      # ---------------------------------------------------------
+      # 14. BUILD IOS APPLICATION
+      # ---------------------------------------------------------
+      - name: Build iOS application
+        run: |
+          set -Eeuo pipefail
+
+          bash scripts/ios/build_app.sh
+
+          APP="$APP_BUILD_DIR/Build/Products/Release-iphoneos/BleachVsNarutoPocket.app"
+
+          test -d "$APP" || {
+            echo "ERROR: iOS app bundle was not generated."
+            exit 1
+          }
+
+          test -f "$APP/project/game.config"
+          test -d "$APP/.engine/system"
+
+      # ---------------------------------------------------------
+      # 15. PACKAGE IPA
+      # ---------------------------------------------------------
       - name: Package IPA
-        run: bash scripts/ios/package_ipa.sh
+        run: |
+          set -Eeuo pipefail
+
+          bash scripts/ios/package_ipa.sh
         env:
           IOS_SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_SIGNING_CERTIFICATE_P12_BASE64 }}
           IOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.IOS_SIGNING_CERTIFICATE_PASSWORD }}
@@ -123,24 +416,41 @@ jobs:
           IOS_PROVISIONING_PROFILE_SPECIFIER: ${{ secrets.IOS_PROVISIONING_PROFILE_SPECIFIER }}
           IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
 
-      # 12. Validate IPA.
-      - name: Validate IPA
-        run: bash scripts/ios/validate_ipa.sh
+      # ---------------------------------------------------------
+      # 16. VALIDATE IPA
+      # ---------------------------------------------------------
+      - name: Validate final IPA
+        run: |
+          set -Eeuo pipefail
 
-      # 13. Record build metadata.
-      - name: Write build info
-        run: bash scripts/ios/write_build_info.sh
+          bash scripts/ios/validate_ipa.sh
 
-      # 14. Upload IPA.
+          test -s "$OUT_DIR/BleachVsNarutoPocket.ipa"
+
+      # ---------------------------------------------------------
+      # 17. RECORD BUILD INFORMATION
+      # ---------------------------------------------------------
+      - name: Write build information
+        run: |
+          set -Eeuo pipefail
+
+          bash scripts/ios/write_build_info.sh
+
+      # ---------------------------------------------------------
+      # 18. UPLOAD IPA
+      # ---------------------------------------------------------
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: BleachVsNarutoPocket-iOS-IPA
           path: build/ipa/BleachVsNarutoPocket.ipa
           if-no-files-found: error
+          retention-days: 14
 
-      # 15. Upload logs even when build fails.
-      - name: Upload logs and reports
+      # ---------------------------------------------------------
+      # 19. ALWAYS UPLOAD LOGS
+      # ---------------------------------------------------------
+      - name: Upload build logs and reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -149,3 +459,4 @@ jobs:
             build-logs/
             build-reports/
           if-no-files-found: warn
+          retention-days: 14
