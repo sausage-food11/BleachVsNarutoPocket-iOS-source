@@ -1,0 +1,132 @@
+name: Build iOS IPA
+
+# Full pipeline on a macOS runner (no personal Mac needed):
+#   checkout + submodules -> tools (Java/FFDec/Python/CMake/XcodeGen) ->
+#   convert full asset roster -> validate assets -> build Pocket2D + SDL3 +
+#   Box2D + Lua for iOS arm64 -> build + embed app -> package IPA ->
+#   validate IPA -> upload artifacts (IPA, logs, reports).
+#
+# Works with an empty cache. Unsigned IPA is produced when no signing secrets
+# exist; with the four signing secrets set (see docs/ios-sideload.md) the IPA
+# is signed automatically. No keys or passwords are hardcoded.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  # Pinned engine commit the iOS patch was produced against (see
+  # ios-port/pocket2d/BASE_COMMIT). Bump together with the patch.
+  POCKET2D_BASE_COMMIT: 4d5fd6254c0ac8e7b5aef0b6a604cbd3b0132db1
+  # Pinned FFDec release for the asset converters (convert_*.py).
+  FFDEC_VERSION: "26.2.1"
+  JAVA_VERSION: "17"
+  CONVERT_JOBS: "6"
+
+jobs:
+  build-ios:
+    runs-on: macos-14
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout game repo with submodules (recursive, pinned SHAs)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record source versions
+        run: |
+          mkdir -p build-reports build-logs
+          {
+            echo "## Source versions"
+            echo "- game repo: $(git rev-parse HEAD)"
+            git submodule status
+          } | tee build-reports/source_versions.txt
+
+      - name: Cache converted assets (build works when cache is empty)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/convert
+            images/bvn
+            audio/bvn
+            data/bvn
+            component_types/generated
+          key: bvn-assets-${{ runner.os }}-${{ hashFiles('tools/convert_bvn.py', 'tools/convert_maps.py', 'tools/convert_effects.py', 'tools/convert_ui.py', 'tools/convert_musou_ui.py') }}-${{ hashFiles('ios-port/pocket2d/BASE_COMMIT') }}
+
+      - name: Install tools (CMake, Ninja, XcodeGen, Java, FFDec, Python venv)
+        run: bash scripts/ios/setup_tools.sh
+
+      - name: Convert assets (full roster)
+        run: bash scripts/ios/convert_assets.sh
+
+      - name: Validate converted assets
+        run: bash scripts/ios/validate_assets.sh
+
+      - name: Fetch Pocket2D at pinned commit and apply the iOS patch
+        run: |
+          P2D="$RUNNER_TEMP/pocket2d"
+          rm -rf "$P2D"
+          git init -q "$P2D"
+          cd "$P2D"
+          git remote add origin https://github.com/qiulinfan/pocket2d.git
+          git fetch -q --depth 1 origin "$POCKET2D_BASE_COMMIT"
+          git checkout -q FETCH_HEAD
+          git config user.email "ci@local" && git config user.name "ci"
+          git apply "$GITHUB_WORKSPACE/ios-port/pocket2d/patches/0001-ios-arm64-runtime.patch"
+          echo "POCKET2D_DIR=$P2D" >> "$GITHUB_ENV"
+          git rev-parse HEAD
+
+      - name: Build Pocket2D + dependencies for iOS arm64 (static)
+        run: bash scripts/ios/build_pocket2d_ios.sh
+        env:
+          REPO_ROOT: ${{ github.workspace }}
+
+      - name: Stage offline game bundle (project + .engine)
+        run: bash scripts/ios/stage_project.sh
+        env:
+          STAGE_DIR: ${{ github.workspace }}/build/stage
+
+      - name: Build iOS app and embed resources
+        run: bash scripts/ios/build_app.sh
+
+      - name: Package IPA
+        run: bash scripts/ios/package_ipa.sh
+        env:
+          REPO_ROOT: ${{ github.workspace }}
+          IOS_SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.IOS_SIGNING_CERTIFICATE_P12_BASE64 }}
+          IOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.IOS_SIGNING_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_SIGNING_IDENTITY: ${{ secrets.IOS_SIGNING_IDENTITY }}
+          IOS_PROVISIONING_PROFILE_SPECIFIER: ${{ secrets.IOS_PROVISIONING_PROFILE_SPECIFIER }}
+          IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
+
+      - name: Validate IPA
+        run: bash scripts/ios/validate_ipa.sh
+        env:
+          REPO_ROOT: ${{ github.workspace }}
+
+      - name: Write build info (commits + submodule SHAs)
+        run: bash scripts/ios/write_build_info.sh
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BleachVsNarutoPocket-iOS-IPA
+          path: build/ipa/BleachVsNarutoPocket.ipa
+          if-no-files-found: error
+
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BleachVsNarutoPocket-iOS-build-logs
+          path: |
+            build-logs/
+            build-reports/
+          if-no-files-found: warn
